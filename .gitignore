@@ -13,6 +13,7 @@ coverage/
 
 # Local chat exports and attachments
 chats/
+seed/
 
 # Editors and operating systems
 .idea/
@@ -28,3 +29,7 @@ Desktop.ini
 *.tmp
 *.temp
 .cache/
+
+# Rust and Tauri generated output
+**/target/
+apps/tauri/src-tauri/gen/

@@ -1,0 +1,23 @@
+{
+  "name": "@b-counting/tauri",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "lint": "tsc --noEmit -p tsconfig.node.json",
+    "tauri": "tauri",
+    "desktop": "tauri dev",
+    "bundle": "tauri build"
+  },
+  "dependencies": {
+    "@b-counting/react-app": "*",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}
