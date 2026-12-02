@@ -1,0 +1,13 @@
+[Unit]
+Description=B Counting local speech bridge
+PartOf=clearread.service
+After=clearread.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 %h/Projects/screen-reader/integration/web/bridge.py --origin tauri://localhost --origin http://localhost:5173 --origin http://localhost:1420
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=clearread.service

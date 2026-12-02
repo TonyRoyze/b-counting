@@ -70,13 +70,16 @@ jobs:
       - name: Cache Rust build files
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: apps/tauri/src-tauri
           key: ${{ matrix.target }}
 
       - name: Install JavaScript dependencies
         run: npm ci
 
-      - name: Run tests
+      - name: Check TypeScript
+        run: npm run lint
+
+      - name: Test shared workspace
         run: npm test
 
       - name: Build and publish installers
@@ -84,10 +87,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          projectPath: apps/tauri
           tagName: v__VERSION__
-          releaseName: B-Counting v__VERSION__
+          releaseName: B Counting v__VERSION__
           releaseBody: |
-            B-Counting desktop installers.
+            B Counting desktop installers.
 
             Choose the DMG for macOS, EXE or MSI for Windows, and AppImage or DEB for Linux.
           releaseDraft: true
@@ -117,14 +121,14 @@ jobs:
       - name: Cache GPUI build files
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: native-gpui -> target
+          workspaces: apps/native-gpui -> target
           key: gpui-${{ matrix.target }}
 
       - name: Build GPUI app
-        run: cargo build --manifest-path native-gpui/Cargo.toml --release --locked --target ${{ matrix.target }}
+        run: cargo build --manifest-path apps/native-gpui/Cargo.toml --release --locked --target ${{ matrix.target }}
 
       - name: Package GPUI app
-        run: tar -C native-gpui/target/${{ matrix.target }}/release -czf b-counting-gpui-${{ matrix.target }}.tar.gz b-counting-gpui
+        run: tar -C apps/native-gpui/target/${{ matrix.target }}/release -czf b-counting-gpui-${{ matrix.target }}.tar.gz b-counting-gpui
 
       - name: Store GPUI build artifact
         uses: actions/upload-artifact@v7

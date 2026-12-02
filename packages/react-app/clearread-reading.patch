@@ -1,0 +1,263 @@
+--- a/src/menu.rs
++++ b/src/menu.rs
+@@ -12,12 +12,29 @@
+ #[derive(Debug, Deserialize, Serialize)]
+ #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+ pub enum MenuEvent {
+-    Announce { app: String, text: String },
+-    Selection { text: String },
+-    Input { text: String },
++    Announce {
++        app: String,
++        text: String,
++    },
++    Read {
++        app: String,
++        text: String,
++        reply: String,
++    },
++    StopReading {
++        app: String,
++    },
++    Selection {
++        text: String,
++    },
++    Input {
++        text: String,
++    },
+     Closed,
+     ToggleKeys,
+-    Inspect { reply: String },
++    Inspect {
++        reply: String,
++    },
+ }
+ 
+ pub fn socket_path() -> Result<PathBuf> {
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -159,9 +159,16 @@
+                     Ok(menu::MenuEvent::Announce { app, text }) => {
+                         if menu::validate_announcement(&app, &text) {
+                             debug.last_event = format!("App announcement: {app}");
+-                            speech.speak_text(&text);
++                            speech.speak_ui(&text);
+                         }
+                     }
++                    Ok(menu::MenuEvent::Read { app, text, reply }) => {
++                        let ready = menu::validate_announcement(&app, &text) && speech.natural_ready();
++                        if menu_socket.reply(&reply, &serde_json::json!({"accepted": ready})).await.is_ok() && ready {
++                            speech.read_for(&app, &text);
++                        }
++                    }
++                    Ok(menu::MenuEvent::StopReading { app }) => speech.stop_for(&app),
+                     Ok(menu::MenuEvent::Selection { text }) => {
+                         menu_active = true;
+                         debug.password = false;
+--- a/src/speech.rs
++++ b/src/speech.rs
+@@ -6,7 +6,7 @@
+ use anyhow::{Result, bail};
+ 
+ pub struct Speech {
+-    route: Mutex<()>,
++    route: Mutex<Option<String>>,
+     last: Mutex<String>,
+     fast: Arc<Mutex<FastSpeech>>,
+     #[cfg(feature = "kokoro")]
+@@ -38,7 +38,7 @@
+         let fast = Arc::new(Mutex::new(FastSpeech::default()));
+         match backend.as_str() {
+             "dispatcher" => Ok(Self {
+-                route: Mutex::new(()),
++                route: Mutex::new(None),
+                 last: Mutex::new(String::new()),
+                 fast: fast.clone(),
+                 #[cfg(feature = "kokoro")]
+@@ -46,7 +46,7 @@
+             }),
+             #[cfg(feature = "kokoro")]
+             "kokoro" => Ok(Self {
+-                route: Mutex::new(()),
++                route: Mutex::new(None),
+                 last: Mutex::new(String::new()),
+                 fast: fast.clone(),
+                 kokoro: Some(kokoro::Worker::new(fast)?),
+@@ -58,7 +58,20 @@
+     }
+ 
+     pub fn speak_text(&self, text: &str) {
+-        let _route = self.route.lock().unwrap();
++        self.read_for("", text);
++    }
++
++    pub fn natural_ready(&self) -> bool {
++        #[cfg(feature = "kokoro")]
++        if let Some(worker) = &self.kokoro {
++            return worker.playback.lock().unwrap().ready;
++        }
++        false
++    }
++
++    pub fn read_for(&self, app: &str, text: &str) {
++        let mut owner = self.route.lock().unwrap();
++        *owner = Some(app.to_owned());
+         // Invalidate in-flight synthesis before stopping its fallback output.
+         #[cfg(feature = "kokoro")]
+         if let Some(worker) = &self.kokoro {
+@@ -77,8 +90,24 @@
+         self.fast.lock().unwrap().speak_dispatcher(text);
+     }
+ 
++    pub fn stop_for(&self, app: &str) {
++        let mut owner = self.route.lock().unwrap();
++        if owner.as_deref() != Some(app) {
++            return;
++        }
++        *owner = None;
++        #[cfg(feature = "kokoro")]
++        if let Some(worker) = &self.kokoro {
++            kokoro::Interrupt {
++                playback: worker.playback.clone(),
++            }
++            .stop();
++        }
++    }
++
+     pub fn speak_ui(&self, text: &str) {
+-        let _route = self.route.lock().unwrap();
++        let mut owner = self.route.lock().unwrap();
++        *owner = None;
+         *self.last.lock().unwrap() = text.to_owned();
+         #[cfg(feature = "kokoro")]
+         if let Some(worker) = &self.kokoro {
+@@ -196,6 +225,7 @@
+ 
+     #[derive(Default)]
+     pub(super) struct Playback {
++        pub(super) ready: bool,
+         generation: u64,
+         sink: Option<Sink>,
+     }
+@@ -262,6 +292,7 @@
+                     let engine = match engine {
+                         Ok(engine) => {
+                             eprintln!("Kokoro ready (voice: {voice_name}, speed: {speed})");
++                            shared.lock().unwrap().ready = true;
+                             Some(engine)
+                         }
+                         Err(error) => {
+@@ -412,7 +443,7 @@
+             }));
+             let (requests, receiver) = watch::channel((0, String::new()));
+             let speech = super::super::Speech {
+-                route: Mutex::new(()),
++                route: Mutex::new(None),
+                 last: Mutex::new(String::new()),
+                 fast: fast.clone(),
+                 kokoro: Some(Worker {
+--- a/integration/web/bridge.py
++++ b/integration/web/bridge.py
+@@ -4,6 +4,7 @@
+ import json
+ import os
+ import socket
++import secrets
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from urllib.parse import urlsplit
+ 
+@@ -11,6 +12,8 @@
+ 
+ 
+ def valid_origin(origin):
++    if origin == "tauri://localhost":
++        return True
+     parsed = urlsplit(origin)
+     return (parsed.scheme in ('http', 'https') and bool(parsed.hostname)
+             and not parsed.username and not parsed.password
+@@ -49,7 +52,7 @@
+         self.wfile.write(body)
+ 
+     def do_OPTIONS(self):
+-        if not self.allowed() or self.path not in ('/v1/announce', '/v1/status'):
++        if not self.allowed() or self.path not in ('/v1/announce', '/v1/status', '/v1/read', '/v1/stop'):
+             return self.respond(403)
+         self.send_response(204)
+         self.send_header('Access-Control-Allow-Origin', self.headers['Origin'])
+@@ -85,7 +88,7 @@
+     def do_POST(self):
+         if not self.allowed():
+             return self.respond(403)
+-        if self.path != '/v1/announce':
++        if self.path not in ('/v1/announce', '/v1/read', '/v1/stop'):
+             return self.respond(404)
+         if self.headers.get_content_type() != 'application/json':
+             return self.respond(415)
+@@ -96,12 +99,31 @@
+             if not 0 < size <= MAX_BODY:
+                 return self.respond(413)
+             self.connection.settimeout(2)
+-            payload = announcement(json.loads(self.rfile.read(size)))
++            body = json.loads(self.rfile.read(size))
++            if self.path == '/v1/stop':
++                if not isinstance(body, dict) or set(body) != {'app'}:
++                    raise ValueError('Expected app')
++                announcement({'app': body['app'], 'text': 'stop'})
++                payload = json.dumps({'kind': 'stop_reading', 'app': body['app']}).encode()
++            else:
++                payload = announcement(body)
++
+         except (ValueError, OSError):
+             return self.respond(400)
+         try:
+             with self.connect_reader() as channel:
+-                channel.send(payload)
++                if self.path == '/v1/read':
++                    reply = os.path.join(os.path.dirname(self.server.reader_socket),
++                                         '.clearread-inspector-' + secrets.token_hex(8) + '.sock')
++                    channel.bind(reply)
++                    try:
++                        channel.send(json.dumps({**body, 'kind': 'read', 'reply': reply}).encode())
++                        if not json.loads(channel.recv(256)).get('accepted'):
++                            return self.respond(503, {'available': False})
++                    finally:
++                        os.unlink(reply)
++                else:
++                    channel.send(payload)
+         except OSError:
+             return self.respond(503, {'available': False})
+         self.respond(202, {'accepted': True})
+@@ -109,7 +131,7 @@
+ 
+ def serve(origins, reader_socket, port=17865):
+     if not origins or not all(valid_origin(origin) for origin in origins):
+-        raise ValueError('Supply exact HTTP(S) origins without paths or trailing slashes')
++        raise ValueError('Supply exact app origins without paths or trailing slashes')
+     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+     server.daemon_threads = True
+     server.origins = set(origins)
+--- a/tests/app_bridge_test.py
++++ b/tests/app_bridge_test.py
+@@ -40,6 +40,22 @@
+         conn.close()
+         return result
+ 
++    def test_natural_read_requires_ready_reader_and_stop_names_session(self):
++        payload = {'app': 'B Counting/session', 'text': 'Two expenses.'}
++        for ready in (True, False):
++            def answer():
++                message, peer = self.reader.recvfrom(32768)
++                event = json.loads(message)
++                self.assertEqual(event, {'kind': 'read', **payload, 'reply': peer})
++                self.reader.sendto(json.dumps({'accepted': ready}).encode(), peer)
++            worker = threading.Thread(target=answer)
++            worker.start()
++            self.assertEqual(self.request('POST', '/v1/read', json.dumps(payload))[0],
++                             202 if ready else 503)
++            worker.join()
++        self.assertEqual(self.request('POST', '/v1/stop', json.dumps({'app': payload['app']}))[0], 202)
++        self.assertEqual(json.loads(self.reader.recv(32768)), {'kind': 'stop_reading', 'app': payload['app']})
++
+     def test_delivery_and_cors(self):
+         status, headers, _ = self.request('OPTIONS', '/v1/announce')
+         self.assertEqual(status, 204)
